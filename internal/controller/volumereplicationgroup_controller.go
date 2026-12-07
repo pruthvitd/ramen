@@ -413,6 +413,21 @@ func filterPVC(reader client.Reader, pvc *corev1.PersistentVolumeClaim, log logr
 	return req
 }
 
+// vmRecipeSelectorLabelValue extracts the single value of the vm-recipe's
+// well-known matchExpressions entry (key: recipecore.VMLabelSelector,
+// operator: In, one value) from a resolved pvcSelector.LabelSelector.
+func vmRecipeSelectorLabelValue(sel metav1.LabelSelector) (key, value string, ok bool) {
+	for _, expr := range sel.MatchExpressions {
+		if expr.Key == recipecore.VMLabelSelector &&
+			expr.Operator == metav1.LabelSelectorOpIn &&
+			len(expr.Values) == 1 {
+			return expr.Key, expr.Values[0], true
+		}
+	}
+
+	return "", "", false
+}
+
 //nolint:lll // disabling line length linter
 // +kubebuilder:rbac:groups=ramendr.openshift.io,resources=volumereplicationgroups,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=ramendr.openshift.io,resources=volumereplicationgroups/status,verbs=get;update;patch
@@ -2578,7 +2593,145 @@ func (v *VRGInstance) CheckForVMConflictOnPrimary() error {
 		return err
 	}
 
+	v.syncDeclaredVMVolumeProtection(vmList, vmNamespace)
+
 	return nil
+}
+
+// syncDeclaredVMVolumeProtection reconciles PVC protection against each
+// protected VM's declared volumes (vm.spec.template.spec.volumes), in both
+// directions:
+//
+//   - Protect: a volume declared by a VM but not yet covered by this VRG's
+//     pvcSelector - e.g. hotplugged outside pvcSelector's reach, whether via
+//     `virtctl addvolume --persist` or declared directly with
+//     hotpluggable: true - gets labeled once the VM<->pod relationship
+//     confirms it's genuinely attached, not just declared.
+//   - Unprotect: a PVC this VRG currently protects via that same label, but
+//     that no longer appears in any protected VM's declared volumes (e.g.
+//     `virtctl removevolume`, or edited out of vm.spec), gets the label
+//     removed. It then falls out of pvcSelector on the next reconcile, and
+//     the existing pvcsDeselectedUnprotect flow cleans up its VR/VolSync
+//     protection as usual.
+//
+// Runs on every clean Primary reconcile for vm-recipe VRGs (see
+// reconcileAsPrimary), so it acts as a standing backstop in both directions:
+// it needs no PVC watch event of its own to notice an already-existing PVC
+// that was hotplugged or detached long after creation, unlike filterPVC
+// which only reacts to the PVC's own create/update/delete events.
+//
+// Best-effort: failures are logged, not returned, so a labeling hiccup never
+// blocks the VM-conflict check this is called from.
+func (v *VRGInstance) syncDeclaredVMVolumeProtection(vmList, vmNamespaceList []string) {
+	labelKey, labelValue, ok := vmRecipeSelectorLabelValue(v.recipeElements.PvcSelector.LabelSelector)
+	if !ok {
+		return
+	}
+
+	vms, err := util.ListVMsByVMNamespace(v.ctx, v.reconciler.Client, v.log, vmNamespaceList, vmList)
+	if err != nil {
+		v.log.Error(err, "Failed to list protected VMs for declared-volume protection check")
+
+		return
+	}
+
+	declared := sets.NewString()
+
+	for i := range vms {
+		v.labelDeclaredVolumesForVM(&vms[i], labelKey, labelValue)
+		declared.Insert(util.DeclaredPVCNames(&vms[i])...)
+	}
+
+	v.unlabelUndeclaredVolumes(declared, labelKey, labelValue)
+}
+
+// unlabelUndeclaredVolumes removes labelKey from any PVC this VRG currently
+// protects (via the vm-recipe pvcSelector label) whose name isn't in
+// declaredPVCs - i.e. no protected VM declares it anymore.
+func (v *VRGInstance) unlabelUndeclaredVolumes(declaredPVCs sets.String, labelKey, labelValue string) {
+	protectedPVCs := v.collectProtectedPVCs()
+
+	for i := range protectedPVCs {
+		if protectedPVCs[i].GetLabels()[labelKey] != labelValue {
+			continue // not managed by this VRG's vm-recipe label
+		}
+
+		if declaredPVCs.Has(protectedPVCs[i].Name) {
+			continue // still declared by a protected VM
+		}
+
+		// Deep-copy before mutating: protectedPVCs[i].Labels aliases the map
+		// held in v.volRepPVCs/v.volSyncPVCs, which the rest of this
+		// reconcile still reads from.
+		pvc := protectedPVCs[i].DeepCopy()
+		patch := client.MergeFrom(pvc.DeepCopy())
+		delete(pvc.Labels, labelKey)
+
+		if err := v.reconciler.Client.Patch(v.ctx, pvc, patch); err != nil {
+			v.log.Error(err, "Failed to unlabel PVC no longer declared by any protected VM", "pvc", pvc.Name)
+
+			continue
+		}
+
+		v.log.Info("Unlabeled PVC no longer declared by any protected VM", "pvc", pvc.Name, "label", labelKey)
+	}
+}
+
+func (v *VRGInstance) labelDeclaredVolumesForVM(vm *virtv1.VirtualMachine, labelKey, labelValue string) {
+	for _, pvcName := range util.DeclaredPVCNames(vm) {
+		v.labelDeclaredVolumeIfUnprotected(vm, pvcName, labelKey, labelValue)
+	}
+}
+
+// labelDeclaredVolumeIfUnprotected labels pvcName with labelKey/labelValue
+// once the VM<->pod relationship confirms vm genuinely mounts it. A PVC
+// declared in vm.spec but not yet actually attached (hotplug still pending,
+// or PVC not yet created) is left for the next reconcile rather than trusted
+// on the spec declaration alone.
+func (v *VRGInstance) labelDeclaredVolumeIfUnprotected(
+	vm *virtv1.VirtualMachine, pvcName, labelKey, labelValue string,
+) {
+	pvc := &corev1.PersistentVolumeClaim{}
+
+	key := types.NamespacedName{Namespace: vm.Namespace, Name: pvcName}
+	if err := v.reconciler.Client.Get(v.ctx, key, pvc); err != nil {
+		return // not created yet, or a transient error; next reconcile retries
+	}
+
+	if pvc.GetLabels()[labelKey] == labelValue {
+		return // already protected
+	}
+
+	tracedVM, err := util.FindOwningVMForPVC(v.ctx, v.reconciler.Client, pvc, v.log)
+	if err != nil {
+		v.log.Error(err, "Failed to validate VM-to-pod relationship for declared volume",
+			"pvc", pvcName, "vm", vm.Name)
+
+		return
+	}
+
+	if tracedVM == nil || tracedVM.GetUID() != vm.GetUID() {
+		// Declared in vm.spec but not (yet) genuinely mounted by this VM's
+		// pod - e.g. hotplug still in progress. Wait for the next reconcile.
+		return
+	}
+
+	patch := client.MergeFrom(pvc.DeepCopy())
+
+	if pvc.Labels == nil {
+		pvc.Labels = map[string]string{}
+	}
+
+	pvc.Labels[labelKey] = labelValue
+
+	if err := v.reconciler.Client.Patch(v.ctx, pvc, patch); err != nil {
+		v.log.Error(err, "Failed to label declared VM volume for protection", "pvc", pvcName, "vm", vm.Name)
+
+		return
+	}
+
+	v.log.Info("Labeled declared VM volume for protection",
+		"pvc", pvcName, "vm", vm.Name, "label", labelKey+"="+labelValue)
 }
 
 func (v *VRGInstance) CheckForVMConflictOnSecondary() error {

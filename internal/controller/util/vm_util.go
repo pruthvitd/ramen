@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -18,8 +20,11 @@ import (
 )
 
 const (
-	KindVirtualMachine = "VirtualMachine"
-	KubeVirtAPIVersion = "kubevirt.io/v1"
+	KindVirtualMachine         = "VirtualMachine"
+	KindVirtualMachineInstance = "VirtualMachineInstance"
+	KubeVirtAPIVersion         = "kubevirt.io/v1"
+	KindPod                    = "Pod"
+	CoreAPIVersion             = "v1"
 	// VMStaticIPAnnotation is the annotation on spec.template.metadata that
 	// pre-reserves a specific IP from an OVN-K8s UDN/CUDN network.
 	// VMs carrying this annotation require IP translation during DR.
@@ -250,6 +255,155 @@ func IsOwnedByVM(
 	}
 
 	return nil, fmt.Errorf("no VM found in ownership chain")
+}
+
+// FindOwningVMForPVC finds the VirtualMachine that persistently mounts the given PVC.
+// Unlike IsOwnedByVM, which walks the PVC's own ownerReferences, this handles
+// hotplugged PVCs: KubeVirt does not set an ownerReference on a PVC that is
+// hotplugged onto a running VM (virtctl addvolume). The PVC is only referenced
+// by name from the pod mounting it (hp-volume-* or virt-launcher-*), and from
+// vm.spec.template.spec.volumes when attached with --persist.
+//
+// Returns (nil, nil) when the PVC isn't (yet) mounted by any VM-owned pod, or
+// when the owning VM doesn't declare the PVC in its spec (ephemeral hotplug) —
+// both are legitimate non-error states, not failures.
+func FindOwningVMForPVC(
+	ctx context.Context,
+	c client.Client,
+	pvc *corev1.PersistentVolumeClaim,
+	log logr.Logger,
+) (*virtv1.VirtualMachine, error) {
+	pod, err := findPodMountingPVC(ctx, c, pvc)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list pods in namespace %s: %w", pvc.Namespace, err)
+	}
+
+	if pod == nil {
+		return nil, nil
+	}
+
+	vmi := findOwningVMI(ctx, c, pod)
+	if vmi == nil {
+		return nil, nil
+	}
+
+	vm := &virtv1.VirtualMachine{}
+	if !getOwner(ctx, c, vmi, KindVirtualMachine, KubeVirtAPIVersion, vm) {
+		return nil, nil
+	}
+
+	if !vmDeclaresVolume(vm, pvc.Name) {
+		log.Info("PVC mounted by VM but not declared in VM spec; treating as ephemeral hotplug",
+			"pvc", pvc.Name, "vm", vm.Name)
+
+		return nil, nil
+	}
+
+	return vm, nil
+}
+
+// findOwningVMI resolves the VirtualMachineInstance that ultimately owns pod.
+// A pod mounting a boot/DataVolume-backed PVC (virt-launcher-*) is owned by
+// the VMI directly. A pod mounting a hotplugged PVC (hp-volume-*) is instead
+// owned by that VMI's virt-launcher pod, one hop further up - so this follows
+// intermediate Pod owners (bounded, to avoid an unexpected ownership cycle).
+func findOwningVMI(ctx context.Context, c client.Client, pod *corev1.Pod) *virtv1.VirtualMachineInstance {
+	const maxHops = 3
+
+	current := client.Object(pod)
+
+	for range maxHops {
+		vmi := &virtv1.VirtualMachineInstance{}
+		if getOwner(ctx, c, current, KindVirtualMachineInstance, KubeVirtAPIVersion, vmi) {
+			return vmi
+		}
+
+		ownerPod := &corev1.Pod{}
+		if !getOwner(ctx, c, current, KindPod, CoreAPIVersion, ownerPod) {
+			return nil
+		}
+
+		current = ownerPod
+	}
+
+	return nil
+}
+
+// findPodMountingPVC returns the pod in pvc.Namespace whose spec.volumes
+// references the given PVC by name, or nil if none is found (yet).
+func findPodMountingPVC(ctx context.Context, c client.Client, pvc *corev1.PersistentVolumeClaim) (*corev1.Pod, error) {
+	podList := &corev1.PodList{}
+	if err := c.List(ctx, podList, client.InNamespace(pvc.Namespace)); err != nil {
+		return nil, err
+	}
+
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+
+		for _, vol := range pod.Spec.Volumes {
+			if vol.PersistentVolumeClaim != nil && vol.PersistentVolumeClaim.ClaimName == pvc.Name {
+				return pod, nil
+			}
+		}
+	}
+
+	return nil, nil
+}
+
+// getOwner fetches the owner reference matching kind/apiVersion on obj into out.
+// Returns false (no error surfaced) if no such owner reference is present, the
+// referenced object can't be fetched, or its UID no longer matches (stale ref).
+func getOwner(
+	ctx context.Context,
+	c client.Client,
+	obj client.Object,
+	kind, apiVersion string,
+	out client.Object,
+) bool {
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.Kind != kind || ref.APIVersion != apiVersion {
+			continue
+		}
+
+		if err := c.Get(ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: ref.Name}, out); err != nil {
+			return false
+		}
+
+		return out.GetUID() == ref.UID
+	}
+
+	return false
+}
+
+// vmDeclaresVolume reports whether the VM's template declares a volume backed
+// by the given PVC name, either directly or via a DataVolume of the same name.
+func vmDeclaresVolume(vm *virtv1.VirtualMachine, pvcName string) bool {
+	return slices.Contains(DeclaredPVCNames(vm), pvcName)
+}
+
+// DeclaredPVCNames returns the PVC name backing every volume in the VM's
+// template - either a direct PersistentVolumeClaim reference or a DataVolume
+// (whose PVC shares its name) - covering both boot volumes and volumes
+// hotplugged by declaring them directly in vm.spec.template.spec.volumes
+// with hotpluggable: true.
+func DeclaredPVCNames(vm *virtv1.VirtualMachine) []string {
+	if vm.Spec.Template == nil {
+		return nil
+	}
+
+	names := make([]string, 0, len(vm.Spec.Template.Spec.Volumes))
+
+	for _, vol := range vm.Spec.Template.Spec.Volumes {
+		if vol.PersistentVolumeClaim != nil {
+			names = append(names, vol.PersistentVolumeClaim.ClaimName)
+		}
+
+		if vol.DataVolume != nil {
+			names = append(names, vol.DataVolume.Name)
+		}
+	}
+
+	return names
 }
 
 func isKubeVirtVM(o metav1.OwnerReference) bool {
