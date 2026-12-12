@@ -155,6 +155,8 @@ def start(
     if timeout is not None:
         args.extend(("--wait-timeout", f"{timeout}s"))
 
+    args.append("--force")
+
     # TODO: Use --interactive=false when the bug is fixed.
     # https://github.com/kubernetes/minikube/issues/19518
 

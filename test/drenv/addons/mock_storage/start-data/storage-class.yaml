@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: The RamenDR authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Storage class for volumes replicated by the mock-storage-operator.
+# The "offloaded" label tells Ramen that replication is done by an external
+# controller using VolumeGroupReplication. The storageid must be unique per
+# cluster, and the groupreplicationid must be the same on both peers.
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: $name
+  labels:
+    ramendr.openshift.io/offloaded: "true"
+    ramendr.openshift.io/storageid: $name-$cluster-1
+    ramendr.openshift.io/groupreplicationid: $grid
+provisioner: $provisioner
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+

@@ -1,0 +1,87 @@
+# SPDX-FileCopyrightText: The RamenDR authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Environment for Ramen scale testing with simulated Ceph mirroring.
+#
+# Same topology as regional-dr.yaml (hub + dr1 + dr2), but Rook/Ceph and
+# rbd-mirror are replaced by the mock-storage-operator, which implements
+# VolumeGroupReplication using VolSync (rsync-tls over Submariner).
+#
+# The "mock-storage" addon (addons/mock-storage) must deploy, on both dr
+# clusters:
+#  - the mock-storage-operator
+#  - the PSK secret used by the VolSync movers
+#  - an "offloaded" StorageClass and a VolumeGroupReplicationClass labeled with
+#    matching ramendr.openshift.io/storageid and groupreplicationid labels.
+---
+name: "mock-storage-dr"
+
+ramen:
+  hub: hub
+  clusters: [dr1, dr2]
+  topology: regional-dr
+  features:
+    volsync: true
+
+templates:
+  - name: "dr-cluster"
+    driver: "$vm"
+    container_runtime: containerd
+    containerd:
+      plugins:
+        io.containerd.cri.v1.runtime:
+          device_ownership_from_security_context: true
+    network: "$network"
+    # Scale tests create thousands of PVCs, VolSync movers and services.
+    # Adjust to the resources available on the host.
+    cpus: 6
+    memory: "12g"
+    disk_size: "100g"
+    extra_config:
+      # Default is 110 pods per node, which limits the number of VolSync
+      # movers before Ramen becomes the bottleneck.
+      - kubelet.max-pods=1000
+    workers:
+      - addons:
+          - name: csi-addons
+          - name: ocm-cluster
+            args: ["$name", "hub"]
+      - addons:
+          - name: external-snapshotter
+          - name: minio
+          - name: velero
+          - name: olm
+          - name: recipe
+  - name: "hub-cluster"
+    driver: "$vm"
+    container_runtime: containerd
+    network: "$network"
+    cpus: 4
+    memory: "8g"
+    # The default (20g) filled up on the hub (OCM, OLM, Ramen and submariner
+    # images plus logs of crash-looping pods).
+    disk_size: "50g"
+    workers:
+      - addons:
+          - name: ocm-hub
+          - name: ocm-controller
+          - name: olm
+      - addons:
+          - name: submariner
+            args: ["hub", "dr1", "dr2"]
+
+profiles:
+  - name: "dr1"
+    template: "dr-cluster"
+  - name: "dr2"
+    template: "dr-cluster"
+  - name: "hub"
+    template: "hub-cluster"
+
+workers:
+  - addons:
+      - name: volsync
+        args: ["dr1", "dr2"]
+      - name: mock-storage
+        args: ["dr1", "dr2"]
+
